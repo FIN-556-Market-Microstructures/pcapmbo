@@ -17,6 +17,7 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 pyo3 = { version = "0.30.1", features = ["extension-module", "abi3-py39"], optional = true }
+zstd = "0.13"
 
 [features]
 default = []
