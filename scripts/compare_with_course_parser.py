@@ -11,10 +11,11 @@ files named ...YYYYMMDDTHHMMSS.pcap.zst. Both parsers read the same files
 in the same order.
 
 Compared, for every row: capture time, exchange time, message type, symbol,
-locate code and every field carried by the ITCH message itself. Not
-compared: the course parser's side and price on executions, cancels and
-deletes and its side on replaces, which come from its order book rather
-than from the message (checked once pcapmbo has its MBO layer).
+locate code and every field carried by the ITCH message itself. Then the
+fields the course parser takes from its order book (side and price on
+executions, cancels and deletes; side on replaces) are compared with
+pcapmbo's MBO records for the same message: the resting order's side and
+price on the Cancel record, and the new order's side on a replace's Add.
 
 With --cpp-parser (the course repo's C++ build of the same parser), its
 CSV is checked byte for byte against the Python parser's, and all three are
@@ -27,6 +28,7 @@ Exit status 0 if every row matches.
 import argparse
 import csv
 import filecmp
+import struct
 import glob
 import os
 import re
@@ -101,6 +103,41 @@ rows, stats = _pcapmbo._read_itch(sys.argv[2:], symbols=sys.argv[1].split(","))
 print(len(rows), stats["messages"])
 """
 
+PCAPMBO_MBO_TIMED = """
+import sys
+from pcapmbo import _pcapmbo
+blob, stats = _pcapmbo._read_mbo(sys.argv[2:], symbols=sys.argv[1].split(","))
+print(len(blob) // 56, stats["records"])
+"""
+
+# DBN MboMsg, little-endian (see pcapmbo's tests/test_mbo.py)
+MBO = struct.Struct("<BBHIQQqIBBccQiI")
+UNDEF_PRICE = 2**63 - 1
+
+
+def mbo_by_message(blob):
+    """pcapmbo's MBO records grouped by (sequence, ts_recv): the records of one ITCH message."""
+    out = {}
+    for i in range(0, len(blob), MBO.size):
+        r = MBO.unpack_from(blob, i)
+        action, side, price, ts_recv, seq = r[10].decode(), r[11].decode(), r[6], r[12], r[14]
+        out.setdefault((seq, ts_recv), []).append((action, side, price))
+    return out
+
+
+def book_fields(t, recs):
+    """The book-derived fields, from pcapmbo's records for one message, in the course CSV's terms."""
+    itch_side = {"B": "B", "A": "S", "N": ""}
+    dollars = lambda p: None if p == UNDEF_PRICE else Decimal(p) / 10**9  # noqa: E731
+    if t == "U":
+        add = next(r for r in recs if r[0] == "A")
+        return {"book_side": itch_side[add[1]]}
+    cancel = next(r for r in recs if r[0] == "C")
+    out = {"book_side": itch_side[cancel[1]]}
+    if t in "EXD":
+        out["book_price"] = dollars(cancel[2])
+    return out
+
 
 def price(p):
     """pcapmbo keeps 4 implied decimals; the course CSV prints dollars."""
@@ -121,17 +158,18 @@ def course_view(row):
         if t == "F":
             out["mpid"] = note
     elif t == "E":
-        out.update(order_ref=num("order_ref"), shares=num("shares"), match=num("match_num"))
+        out.update(order_ref=num("order_ref"), shares=num("shares"), match=num("match_num"),
+                   book_side=row["side"], book_price=px)
     elif t == "C":
         out.update(order_ref=num("order_ref"), shares=num("shares"), match=num("match_num"), price=px,
-                   printable=note == "printable=Y")
+                   printable=note == "printable=Y", book_side=row["side"])
     elif t == "X":
-        out.update(order_ref=num("order_ref"), shares=num("shares"))
+        out.update(order_ref=num("order_ref"), shares=num("shares"), book_side=row["side"], book_price=px)
     elif t == "D":
-        out.update(order_ref=num("order_ref"))
+        out.update(order_ref=num("order_ref"), book_side=row["side"], book_price=px)
     elif t == "U":
         out.update(new_ref=num("order_ref"), shares=num("shares"), price=px,
-                   old_ref=int(note.split()[-1]))
+                   old_ref=int(note.split()[-1]), book_side=row["side"])
     elif t == "P":
         out.update(side=row["side"], shares=num("shares"), price=px, match=num("match_num"))
     elif t == "Q":
@@ -197,7 +235,8 @@ def main():
         sys.exit(f"no ...YYYYMMDDTHHMMSS.pcap.zst files under {args.root}")
     print(f"{len(files)} file(s): {os.path.basename(files[0])} ... {os.path.basename(files[-1])}")
 
-    flags = ["--tickers", ",".join(symbols), "--include-admin", "--no-book"]
+    # The order book stays on: its side and price are compared with pcapmbo's MBO records.
+    flags = ["--tickers", ",".join(symbols), "--include-admin"]
     if args.max_files:
         flags += ["--max-files", str(args.max_files)]
     timings = {}
@@ -229,10 +268,16 @@ def main():
             if code != 0:
                 sys.exit("pcapmbo failed:\n" + log[-3000:])
             timings[label] = (secs, peak)
+        print("pcapmbo, MBO records ...", flush=True)
+        secs, peak, code, log = run_timed([sys.executable, "-c", PCAPMBO_MBO_TIMED, ",".join(symbols), *files])
+        if code != 0:
+            sys.exit("pcapmbo failed:\n" + log[-3000:])
+        timings["pcapmbo, MBO records"] = (secs, peak)
 
         with open(csv_path, newline="") as fh:
             course_rows = list(csv.DictReader(fh))
     rows, stats = _pcapmbo._read_itch(files, symbols=symbols)
+    mbo = mbo_by_message(_pcapmbo._read_mbo(files, symbols=symbols)[0])
 
     wanted = set(symbols)
     course = {}
@@ -244,7 +289,10 @@ def main():
     ours = {}
     for row in rows:
         if row[3] in COMPARED_TYPES:
-            ours[(row[0], row[1])] = pcapmbo_view(row)
+            v = pcapmbo_view(row)
+            if v["type"] in "ECXDU":
+                v.update(book_fields(v["type"], mbo[(row[0] & 0xFFFFFFFF, row[1])]))
+            ours[(row[0], row[1])] = v
 
     only_course = sorted(set(course) - set(ours))
     only_ours = sorted(set(ours) - set(course))
