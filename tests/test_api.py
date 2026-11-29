@@ -30,11 +30,13 @@ def raw_rows(path, **kw):
 
 def table_rows(batches):
     t = pa.Table.from_batches(list(batches), schema=pcapmbo.schema())
-    rows = t.to_pylist()
-    for r in rows:
-        r["ts_recv"] = int(pa.scalar(r["ts_recv"], pa.timestamp("ns", tz="UTC")).value)
-        r["ts_event"] = int(pa.scalar(r["ts_event"], pa.timestamp("ns", tz="UTC")).value)
-    return t, rows
+    # Timestamps as integer ns: Python datetimes stop at microseconds (and
+    # to_pylist needs pandas to keep nanoseconds).
+    ints = t
+    for name in ("ts_recv", "ts_event"):
+        i = ints.schema.get_field_index(name)
+        ints = ints.set_column(i, name, ints.column(name).cast(pa.int64()))
+    return t, ints.to_pylist()
 
 
 def same(raw, rows):
@@ -61,7 +63,15 @@ def test_every_message_type_and_symbols(tmp_path):
     same(raw_rows(path), rows)
     assert {(r["instrument_id"], r["symbol"]) for r in rows} == {(1, "AAPL"), (2, "MSFT")}
     assert set(t.column("action").to_pylist()) == {"A", "C", "T", "F"}
-    assert t.to_pandas()["action"].dtype.name == "category"
+
+
+def test_dictionary_columns_become_pandas_categories(tmp_path):
+    pytest.importorskip("pandas")
+    cap = capgen.every_message_type()
+    (path,) = cap.write(tmp_path / "x.pcap")
+    df = pa.Table.from_batches(list(pcapmbo.read_pcap(path))).to_pandas()
+    assert {df[c].dtype.name for c in ("action", "side", "symbol")} == {"category"}
+    assert str(df["ts_event"].dtype) == "datetime64[ns, UTC]"
 
 
 def test_symbol_filter(tmp_path):
