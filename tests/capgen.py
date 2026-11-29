@@ -457,13 +457,28 @@ def random_book(seed: int = 0, n_events: int = 2_000, symbols: Sequence[str] = (
     header += [itch.stock_directory(t, i + 1, s) for i, s in enumerate(symbols)]
     cap.packet(header)
     live: Dict[int, Tuple[int, str, int, int]] = {}   # ref -> (locate, side, shares, price)
+    # live refs per locate, with each ref's position, so picking and removing
+    # an order takes constant time however large the book gets
+    by_loc: Dict[int, List[int]] = {i + 1: [] for i in range(len(symbols))}
+    pos: Dict[int, int] = {}
+
+    def track(ref: int, loc: int) -> None:
+        pos[ref] = len(by_loc[loc])
+        by_loc[loc].append(ref)
+
+    def untrack(ref: int, loc: int) -> None:
+        lst, i = by_loc[loc], pos.pop(ref)
+        last = lst.pop()
+        if last != ref:
+            lst[i], pos[last] = last, i
+
     next_ref, match = 1, 1
     mids = {i + 1: 1_000_000 + 100_000 * i for i in range(len(symbols))}
     batch: List[bytes] = []
     for _ in range(n_events):
         t += rng.randint(1, 50_000)
         loc = rng.randint(1, len(symbols))
-        mine = [r for r, o in live.items() if o[0] == loc]
+        mine = by_loc[loc]
         roll = rng.random()
         if not mine or roll < 0.40:
             side = rng.choice("BS")
@@ -473,6 +488,7 @@ def random_book(seed: int = 0, n_events: int = 2_000, symbols: Sequence[str] = (
             msg = itch.add_order(t, loc, ref=next_ref, side=side, shares=shares, price=price,
                                  mpid="ABCD" if rng.random() < 0.05 else None)
             live[next_ref] = (loc, side, shares, price)
+            track(next_ref, loc)
             next_ref += 1
         else:
             ref = rng.choice(mine)
@@ -498,7 +514,9 @@ def random_book(seed: int = 0, n_events: int = 2_000, symbols: Sequence[str] = (
                 msg = itch.order_replace(t, loc, old_ref=ref, new_ref=next_ref, shares=new_shares,
                                          price=new_price)
                 del live[ref]
+                untrack(ref, loc)
                 live[next_ref] = (o_loc, side, new_shares, new_price)
+                track(next_ref, loc)
                 next_ref += 1
                 shares = -1
             else:
@@ -506,6 +524,7 @@ def random_book(seed: int = 0, n_events: int = 2_000, symbols: Sequence[str] = (
                 shares = 0
             if shares == 0:
                 del live[ref]
+                untrack(ref, loc)
             elif shares > 0:
                 live[ref] = (o_loc, side, shares, price)
         if rng.random() < 0.02:
