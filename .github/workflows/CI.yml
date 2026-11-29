@@ -28,6 +28,16 @@ jobs:
       - run: cargo clippy --all-targets --features python -- -D warnings
       - run: cargo test
 
+  msrv:
+    # The oldest Rust that Cargo.toml's rust-version promises. Keep in sync.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+      - run: cargo check --features python
+
   linux:
     runs-on: ${{ matrix.platform.runner }}
     strategy:
@@ -176,7 +186,7 @@ jobs:
     runs-on: ubuntu-latest
     # Only on a version tag (git tag v0.1.0 && git push --tags)
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    needs: [rust, linux, musllinux, windows, macos, sdist]
+    needs: [rust, msrv, linux, musllinux, windows, macos, sdist]
     environment: pypi
     permissions:
       # PyPI trusted publishing and artifact attestations

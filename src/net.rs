@@ -114,7 +114,7 @@ mod tests {
         f.extend((8 + payload.len() as u16).to_be_bytes());
         f.extend([0, 0]);
         f.extend(payload);
-        f.extend(std::iter::repeat(0).take(pad));
+        f.extend(std::iter::repeat_n(0, pad));
         f
     }
 
