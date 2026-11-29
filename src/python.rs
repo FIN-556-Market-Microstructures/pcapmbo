@@ -2,7 +2,6 @@
 //! internal and unstable: it exists for tests and checks while the public
 //! API is built.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 
 use pyo3::exceptions::{PyOSError, PyValueError};
@@ -228,20 +227,17 @@ fn _read_itch<'py>(
     date: Option<&str>,
 ) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyDict>)> {
     let date = parse_date(date)?;
-    let wanted: Option<HashSet<String>> = symbols.map(|v| v.into_iter().collect());
+    // A symbol longer than 8 characters can't exist on the feed, so it simply
+    // matches nothing.
+    let wanted: Option<Vec<itch::Stock>> =
+        symbols.map(|v| v.iter().filter_map(|s| itch::stock_from_str(s)).collect());
     let out = PyList::empty(py);
     let mut err: Option<PyErr> = None;
-    let stats = itch::read_itch(&paths, date, |ev| {
+    let stats = itch::read_itch(&paths, date, wanted.as_deref(), |ev| {
         if err.is_some() {
             return;
         }
         let symbol = ev.stock.map(stock_str);
-        if let Some(w) = &wanted {
-            let keep = ev.msg.header.msg_type == b'S' || symbol.is_some_and(|s| w.contains(s));
-            if !keep {
-                return;
-            }
-        }
         let row = fields(py, &ev.msg.body).and_then(|f| {
             out.append((
                 ev.seq,

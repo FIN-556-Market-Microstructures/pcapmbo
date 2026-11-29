@@ -286,42 +286,122 @@ pub fn decode(m: &[u8]) -> Result<Msg, DecodeError> {
     Ok(Msg { header, body })
 }
 
-/// The day's stock locate codes. Filled from Stock Directory (R) messages,
-/// and, for captures that start after those were sent, from the symbol on
-/// Add (A/F) and Trade (P) messages.
-#[derive(Debug, Default, Clone)]
+/// Pads a symbol to the 8-byte wire form. `None` if it's longer than 8 bytes.
+pub fn stock_from_str(s: &str) -> Option<Stock> {
+    let b = s.as_bytes();
+    if b.len() > 8 {
+        return None;
+    }
+    let mut out = *b"        ";
+    out[..b.len()].copy_from_slice(b);
+    Some(out)
+}
+
+/// Message types that name their stock, so a locate code can be learned
+/// from them: Stock Directory, Add (A/F), Trade, Trading Action, Cross Trade.
+const NAMES_STOCK: [bool; 256] = {
+    let mut t = [false; 256];
+    let types = *b"RAFPHQ";
+    let mut i = 0;
+    while i < types.len() {
+        t[types[i] as usize] = true;
+        i += 1;
+    }
+    t
+};
+
+const LOCATES: usize = 1 << 16;
+
+/// The day's stock locate codes, in flat tables indexed by locate code (no
+/// hashing on the per-message path).
+///
+/// Filled from Stock Directory (R) messages, which always win. Captures that
+/// start after the directory was sent learn a locate from the first message
+/// that names its stock: Add (A/F), Trade (P), Trading Action (H) or Cross
+/// Trade (Q).
+///
+/// With a set of wanted symbols, each locate is also marked wanted or not
+/// when it is learned.
+#[derive(Debug, Clone)]
 pub struct Symbols {
-    by_locate: std::collections::HashMap<u16, Stock>,
+    names: Box<[Option<Stock>]>,
+    wanted_locate: Box<[bool]>,
+    wanted: Option<std::collections::HashSet<Stock>>,
+    known: usize,
+}
+
+impl Default for Symbols {
+    fn default() -> Self {
+        Self::new(None)
+    }
 }
 
 impl Symbols {
+    /// `wanted`: only these symbols count as wanted; `None` means all do.
+    pub fn new(wanted: Option<&[Stock]>) -> Self {
+        Symbols {
+            names: vec![None; LOCATES].into_boxed_slice(),
+            wanted_locate: vec![false; LOCATES].into_boxed_slice(),
+            wanted: wanted.map(|w| w.iter().copied().collect()),
+            known: 0,
+        }
+    }
+
+    fn set(&mut self, locate: u16, stock: Stock) {
+        let i = usize::from(locate);
+        if self.names[i].is_none() {
+            self.known += 1;
+        }
+        self.names[i] = Some(stock);
+        self.wanted_locate[i] = self.wanted.as_ref().map_or(true, |w| w.contains(&stock));
+    }
+
     pub fn learn(&mut self, msg: &Msg) {
         let loc = msg.header.locate;
         match msg.body {
-            Body::StockDirectory { stock, .. } => {
-                self.by_locate.insert(loc, stock);
-            }
-            Body::AddOrder { stock, .. } | Body::Trade { stock, .. } => {
-                self.by_locate.entry(loc).or_insert(stock);
+            Body::StockDirectory { stock, .. } => self.set(loc, stock),
+            Body::AddOrder { stock, .. }
+            | Body::Trade { stock, .. }
+            | Body::TradingAction { stock, .. }
+            | Body::CrossTrade { stock, .. }
+                if !self.is_known(loc) =>
+            {
+                self.set(loc, stock);
             }
             _ => {}
         }
     }
 
     pub fn get(&self, locate: u16) -> Option<&Stock> {
-        self.by_locate.get(&locate)
+        self.names[usize::from(locate)].as_ref()
     }
 
+    pub fn is_known(&self, locate: u16) -> bool {
+        self.names[usize::from(locate)].is_some()
+    }
+
+    /// Known, and one of the wanted symbols (or no filter is set).
+    pub fn is_wanted(&self, locate: u16) -> bool {
+        self.wanted_locate[usize::from(locate)]
+    }
+
+    pub fn has_filter(&self) -> bool {
+        self.wanted.is_some()
+    }
+
+    /// Forgets every locate (a new session); keeps the wanted symbols.
     pub fn clear(&mut self) {
-        self.by_locate.clear();
+        self.names.fill(None);
+        self.wanted_locate.fill(false);
+        self.known = 0;
     }
 
     pub fn len(&self) -> usize {
-        self.by_locate.len()
+        self.known
     }
 
     pub fn is_empty(&self) -> bool {
-        self.by_locate.is_empty()
+        self.known == 0
     }
 }
 
@@ -357,40 +437,72 @@ pub struct ItchStats {
 ///
 /// The trading date (for turning ITCH timestamps into epoch time) is the
 /// Eastern Time date of each session's first packet, unless `date` is given.
+///
+/// With `symbols`, only System Events and messages for those symbols are
+/// emitted. Messages for other symbols are then skipped after reading their
+/// type and locate code, as long as they can't teach a new locate code; they
+/// are still length-checked and counted, so the statistics are the same
+/// with or without a filter.
 pub fn read_itch<P: AsRef<Path>>(
     paths: &[P],
     date: Option<Date>,
+    symbols: Option<&[Stock]>,
     mut emit: impl FnMut(Event<'_>),
 ) -> pcap::Result<ItchStats> {
     let mut counts = [0u64; 256];
     let (mut unknown, mut wrong, mut empty) = (0, 0, 0);
-    let mut symbols = Symbols::default();
+    let mut table = Symbols::new(symbols);
+    let filter = table.has_filter();
     let mut session: Option<Session> = None;
     let mut midnight: u64 = 0;
     let mut dates = Vec::new();
     let mold = mold::read_messages(paths, |m| {
         if session != Some(m.session) {
             session = Some(m.session);
-            symbols.clear();
+            table.clear();
             let d = date.unwrap_or_else(|| clock::eastern_date(m.ts_recv));
             midnight = clock::eastern_midnight_ns(d);
             dates.push(d);
         }
-        let msg = match decode(m.data) {
+        let data = m.data;
+        if filter && data.len() >= 3 {
+            let t = data[0];
+            let loc = u16::from_be_bytes([data[1], data[2]]);
+            let skip = t != b'S'
+                && if table.is_known(loc) {
+                    // a known locate only changes on a new Stock Directory entry
+                    !table.is_wanted(loc) && t != b'R'
+                } else {
+                    !NAMES_STOCK[usize::from(t)]
+                };
+            if skip {
+                match usize::from(MESSAGE_LENGTHS[usize::from(t)]) {
+                    0 => unknown += 1,
+                    n if n != data.len() => wrong += 1,
+                    _ => counts[usize::from(t)] += 1,
+                }
+                return;
+            }
+        }
+        let msg = match decode(data) {
             Ok(msg) => msg,
             Err(DecodeError::Empty) => return empty += 1,
             Err(DecodeError::UnknownType(_)) => return unknown += 1,
             Err(DecodeError::WrongLength { .. }) => return wrong += 1,
         };
         counts[usize::from(msg.header.msg_type)] += 1;
-        symbols.learn(&msg);
+        table.learn(&msg);
+        let loc = msg.header.locate;
+        if filter && msg.header.msg_type != b'S' && !table.is_wanted(loc) {
+            return;
+        }
         emit(Event {
             ts_recv: m.ts_recv,
             ts_event: midnight + msg.header.timestamp,
             session: m.session,
             seq: m.seq,
             msg,
-            stock: symbols.get(msg.header.locate),
+            stock: table.get(loc),
         });
     })?;
     Ok(ItchStats {
@@ -519,6 +631,56 @@ mod tests {
             (msg.header.locate, msg.header.timestamp, msg.body),
             (3, 99, Body::Other)
         );
+    }
+
+    fn msg(t: u8, locate: u16, body: Body) -> Msg {
+        Msg {
+            header: Header {
+                msg_type: t,
+                locate,
+                tracking: 0,
+                timestamp: 0,
+            },
+            body,
+        }
+    }
+
+    #[test]
+    fn learns_locates_from_trading_actions_and_crosses() {
+        let mut s = Symbols::new(Some(&[*b"NVDA    "]));
+        s.learn(&msg(
+            b'H',
+            4,
+            Body::TradingAction {
+                stock: *b"NVDA    ",
+                state: b'T',
+                reason: *b"    ",
+            },
+        ));
+        assert_eq!(s.get(4), Some(b"NVDA    "));
+        assert!(s.is_wanted(4));
+        s.learn(&msg(
+            b'Q',
+            5,
+            Body::CrossTrade {
+                shares: 1,
+                stock: *b"AAPL    ",
+                price: 1,
+                match_number: 1,
+                cross_type: b'O',
+            },
+        ));
+        assert!(s.is_known(5) && !s.is_wanted(5));
+        assert_eq!(s.len(), 2);
+        s.clear();
+        assert!(s.is_empty() && !s.is_wanted(4) && s.has_filter());
+    }
+
+    #[test]
+    fn stock_from_str_pads() {
+        assert_eq!(stock_from_str("NVDA"), Some(*b"NVDA    "));
+        assert_eq!(stock_from_str("ABCDEFGH"), Some(*b"ABCDEFGH"));
+        assert_eq!(stock_from_str("ABCDEFGHI"), None);
     }
 
     #[test]
