@@ -1,0 +1,36 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "pcapmbo"
+description = "Decode raw exchange packet captures (pcap / pcap.zst) into standard market-by-order (MBO) events"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.9"
+dynamic = ["version"]
+keywords = ["pcap", "itch", "market-data", "order-book", "mbo"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.urls]
+Repository = "https://github.com/OWNER/pcapmbo"
+
+[tool.maturin]
+# Rust extension at pcapmbo._pcapmbo; the Python package lives in python/pcapmbo.
+python-source = "python"
+module-name = "pcapmbo._pcapmbo"
+features = ["python"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

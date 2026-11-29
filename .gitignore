@@ -1,0 +1,18 @@
+/target
+__pycache__/
+*.pyc
+*.so
+*.pyd
+.venv/
+dist/
+.pytest_cache/
+
+# Market data never goes in this repo, licensed or not.
+# Tests use synthetic captures or free public data only.
+*.pcap
+*.pcap.zst
+*.pcapng
+*.parquet
+*.dbn
+*.dbn.zst
+/data/

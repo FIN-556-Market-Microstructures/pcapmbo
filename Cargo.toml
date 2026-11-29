@@ -1,0 +1,28 @@
+[package]
+name = "pcapmbo"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Decode raw exchange packet captures (pcap / pcap.zst) into standard market-by-order (MBO) events"
+license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/OWNER/pcapmbo"
+keywords = ["pcap", "itch", "market-data", "order-book", "mbo"]
+categories = ["parser-implementations", "finance"]
+exclude = ["/.github", "/python", "/tests"]
+
+[lib]
+# rlib: the Rust library on crates.io. cdylib: the Python extension built by maturin.
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.30.1", features = ["extension-module", "abi3-py39"], optional = true }
+
+[features]
+default = []
+# Python bindings. maturin turns this on (see pyproject.toml); plain Rust users don't need it.
+python = ["dep:pyo3"]
+
+[profile.release]
+lto = true
+codegen-units = 1
