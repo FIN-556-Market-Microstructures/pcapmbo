@@ -56,6 +56,20 @@ maturin develop            # build the extension into the venv
 pytest                     # Python tests
 ```
 
+### Test captures
+
+Tests never use real market data. `tests/capgen.py` builds synthetic ITCH 5.0
+captures byte by byte (pcap, Ethernet with optional VLAN tag, IPv4, UDP,
+MoldUDP64), together with the list of messages a correct decoder should
+produce. It covers every ITCH 5.0 message type and the cases decoders tend to
+get wrong: heartbeats, non-market frames, A/B duplicates, sequence gaps,
+session changes, microsecond pcaps, truncated frames and files split across a
+session.
+
+```bash
+python tests/capgen.py OUT_DIR    # write the standard fixture files
+```
+
 ## Licence
 
 [Apache-2.0](LICENSE)
