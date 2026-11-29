@@ -24,7 +24,7 @@ dependencies = []
 test = ["pytest>=7"]
 
 [project.urls]
-Repository = "https://github.com/OWNER/pcapmbo"
+Repository = "https://github.com/FIN-556-Market-Microstructures/pcapmbo"
 
 [tool.maturin]
 # Rust extension at pcapmbo._pcapmbo; the Python package lives in python/pcapmbo.
