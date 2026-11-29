@@ -7,7 +7,8 @@
 //! bytes. A count of 0 is a heartbeat and 0xFFFF marks the end of the
 //! session; both carry the next expected sequence number.
 
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use crate::net::{self, Frame};
 use crate::pcap::{self, PcapReader};
@@ -255,16 +256,55 @@ pub fn read_messages<P: AsRef<Path>>(
     paths: &[P],
     mut emit: impl FnMut(Message<'_>),
 ) -> pcap::Result<Stats> {
-    let mut tracker = Tracker::new();
-    let mut buf = Vec::with_capacity(2048);
-    for path in paths {
-        let mut reader = PcapReader::open(path)?;
-        tracker.stats.files += 1;
-        while let Some(rec) = reader.next_record(&mut buf)? {
-            tracker.handle_frame(rec.ts_ns, &buf, &mut emit);
+    let mut stream = FileStream::new(paths);
+    while stream.step(&mut emit)? {}
+    Ok(stream.tracker.stats)
+}
+
+/// The same as [`read_messages`], but resumable: each [`step`](Self::step)
+/// handles one pcap record, so a caller can stop after any number of
+/// messages and carry on later.
+pub struct FileStream {
+    paths: Vec<PathBuf>,
+    next_file: usize,
+    reader: Option<PcapReader<Box<dyn Read>>>,
+    buf: Vec<u8>,
+    pub tracker: Tracker,
+}
+
+impl FileStream {
+    pub fn new<P: AsRef<Path>>(paths: &[P]) -> Self {
+        FileStream {
+            paths: paths.iter().map(|p| p.as_ref().to_path_buf()).collect(),
+            next_file: 0,
+            reader: None,
+            buf: Vec::with_capacity(2048),
+            tracker: Tracker::new(),
         }
     }
-    Ok(tracker.stats)
+
+    /// Handles the next pcap record, opening the next file when one ends.
+    /// Returns `false` once every file has been read.
+    pub fn step(&mut self, emit: &mut impl FnMut(Message<'_>)) -> pcap::Result<bool> {
+        loop {
+            if self.reader.is_none() {
+                let Some(path) = self.paths.get(self.next_file) else {
+                    return Ok(false);
+                };
+                self.reader = Some(PcapReader::open(path)?);
+                self.next_file += 1;
+                self.tracker.stats.files += 1;
+            }
+            let reader = self.reader.as_mut().unwrap();
+            match reader.next_record(&mut self.buf)? {
+                Some(rec) => {
+                    self.tracker.handle_frame(rec.ts_ns, &self.buf, emit);
+                    return Ok(true);
+                }
+                None => self.reader = None,
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -385,6 +385,14 @@ impl Symbols {
         self.wanted_locate[usize::from(locate)]
     }
 
+    /// `(locate, symbol)` of every known, wanted locate, in locate order.
+    pub fn wanted_symbols(&self) -> Vec<(u16, Stock)> {
+        (0..=u16::MAX)
+            .filter(|&l| self.is_wanted(l))
+            .filter_map(|l| self.get(l).map(|s| (l, *s)))
+            .collect()
+    }
+
     pub fn has_filter(&self) -> bool {
         self.wanted.is_some()
     }
@@ -449,73 +457,132 @@ pub fn read_itch<P: AsRef<Path>>(
     symbols: Option<&[Stock]>,
     mut emit: impl FnMut(Event<'_>),
 ) -> pcap::Result<ItchStats> {
-    let mut counts = [0u64; 256];
-    let (mut unknown, mut wrong, mut empty) = (0, 0, 0);
-    let mut table = Symbols::new(symbols);
-    let filter = table.has_filter();
-    let mut session: Option<Session> = None;
-    let mut midnight: u64 = 0;
-    let mut dates = Vec::new();
-    let mold = mold::read_messages(paths, |m| {
-        if session != Some(m.session) {
-            session = Some(m.session);
-            table.clear();
-            let d = date.unwrap_or_else(|| clock::eastern_date(m.ts_recv));
-            midnight = clock::eastern_midnight_ns(d);
-            dates.push(d);
+    let mut decoder = ItchDecoder::new(date, symbols);
+    let mold = mold::read_messages(paths, |m| decoder.handle(m, &mut emit))?;
+    Ok(decoder.stats(mold))
+}
+
+/// The symbols of one trading date: `(locate, symbol)` pairs.
+pub type DaySymbols = (Date, Vec<(u16, Stock)>);
+
+/// The state behind [`read_itch`], usable message by message.
+#[derive(Debug)]
+pub struct ItchDecoder {
+    date: Option<Date>,
+    table: Symbols,
+    filter: bool,
+    session: Option<Session>,
+    session_date: Option<Date>,
+    midnight: u64,
+    counts: [u64; 256],
+    unknown: u64,
+    wrong: u64,
+    empty: u64,
+    dates: Vec<Date>,
+    history: Vec<DaySymbols>,
+}
+
+impl ItchDecoder {
+    pub fn new(date: Option<Date>, symbols: Option<&[Stock]>) -> Self {
+        let table = Symbols::new(symbols);
+        ItchDecoder {
+            date,
+            filter: table.has_filter(),
+            table,
+            session: None,
+            session_date: None,
+            midnight: 0,
+            counts: [0; 256],
+            unknown: 0,
+            wrong: 0,
+            empty: 0,
+            dates: Vec::new(),
+            history: Vec::new(),
+        }
+    }
+
+    /// The current session's locate codes.
+    pub fn symbols(&self) -> &Symbols {
+        &self.table
+    }
+
+    /// The wanted symbols of every session so far, by trading date,
+    /// including the current one.
+    pub fn symbol_history(&self) -> Vec<DaySymbols> {
+        let mut h = self.history.clone();
+        if let Some(d) = self.session_date {
+            h.push((d, self.table.wanted_symbols()));
+        }
+        h
+    }
+
+    pub fn handle(&mut self, m: mold::Message<'_>, emit: &mut impl FnMut(Event<'_>)) {
+        if self.session != Some(m.session) {
+            if let Some(d) = self.session_date {
+                self.history.push((d, self.table.wanted_symbols()));
+            }
+            self.session = Some(m.session);
+            self.table.clear();
+            let d = self.date.unwrap_or_else(|| clock::eastern_date(m.ts_recv));
+            self.midnight = clock::eastern_midnight_ns(d);
+            self.session_date = Some(d);
+            self.dates.push(d);
         }
         let data = m.data;
-        if filter && data.len() >= 3 {
+        if self.filter && data.len() >= 3 {
             let t = data[0];
             let loc = u16::from_be_bytes([data[1], data[2]]);
             let skip = t != b'S'
-                && if table.is_known(loc) {
+                && if self.table.is_known(loc) {
                     // a known locate only changes on a new Stock Directory entry
-                    !table.is_wanted(loc) && t != b'R'
+                    !self.table.is_wanted(loc) && t != b'R'
                 } else {
                     !NAMES_STOCK[usize::from(t)]
                 };
             if skip {
                 match usize::from(MESSAGE_LENGTHS[usize::from(t)]) {
-                    0 => unknown += 1,
-                    n if n != data.len() => wrong += 1,
-                    _ => counts[usize::from(t)] += 1,
+                    0 => self.unknown += 1,
+                    n if n != data.len() => self.wrong += 1,
+                    _ => self.counts[usize::from(t)] += 1,
                 }
                 return;
             }
         }
         let msg = match decode(data) {
             Ok(msg) => msg,
-            Err(DecodeError::Empty) => return empty += 1,
-            Err(DecodeError::UnknownType(_)) => return unknown += 1,
-            Err(DecodeError::WrongLength { .. }) => return wrong += 1,
+            Err(DecodeError::Empty) => return self.empty += 1,
+            Err(DecodeError::UnknownType(_)) => return self.unknown += 1,
+            Err(DecodeError::WrongLength { .. }) => return self.wrong += 1,
         };
-        counts[usize::from(msg.header.msg_type)] += 1;
-        table.learn(&msg);
+        self.counts[usize::from(msg.header.msg_type)] += 1;
+        self.table.learn(&msg);
         let loc = msg.header.locate;
-        if filter && msg.header.msg_type != b'S' && !table.is_wanted(loc) {
+        if self.filter && msg.header.msg_type != b'S' && !self.table.is_wanted(loc) {
             return;
         }
         emit(Event {
             ts_recv: m.ts_recv,
-            ts_event: midnight + msg.header.timestamp,
+            ts_event: self.midnight + msg.header.timestamp,
             session: m.session,
             seq: m.seq,
             msg,
-            stock: table.get(loc),
+            stock: self.table.get(loc),
         });
-    })?;
-    Ok(ItchStats {
-        mold,
-        by_type: (0..=255u8)
-            .filter(|&t| counts[usize::from(t)] > 0)
-            .map(|t| (t, counts[usize::from(t)]))
-            .collect(),
-        unknown_type: unknown,
-        wrong_length: wrong,
-        empty,
-        dates,
-    })
+    }
+
+    pub fn stats(&self, mold: mold::Stats) -> ItchStats {
+        ItchStats {
+            mold,
+            by_type: (0..=255u8)
+                .filter(|&t| self.counts[usize::from(t)] > 0)
+                .map(|t| (t, self.counts[usize::from(t)]))
+                .collect(),
+            unknown_type: self.unknown,
+            wrong_length: self.wrong,
+            empty: self.empty,
+            dates: self.dates.clone(),
+        }
+    }
 }
 
 #[cfg(test)]
