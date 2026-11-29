@@ -353,7 +353,7 @@ impl Symbols {
             self.known += 1;
         }
         self.names[i] = Some(stock);
-        self.wanted_locate[i] = self.wanted.as_ref().map_or(true, |w| w.contains(&stock));
+        self.wanted_locate[i] = self.wanted.as_ref().is_none_or(|w| w.contains(&stock));
     }
 
     pub fn learn(&mut self, msg: &Msg) {
