@@ -16,8 +16,9 @@ exclude = ["/.github", "/python", "/tests"]
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+dbn = "0.75.0"
 pyo3 = { version = "0.30.1", features = ["extension-module", "abi3-py39"], optional = true }
-zstd = "0.13"
+zstd = "0.14"
 
 [features]
 default = []

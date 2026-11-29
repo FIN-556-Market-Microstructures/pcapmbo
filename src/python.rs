@@ -10,7 +10,7 @@ use pyo3::types::{PyBytes, PyDict, PyList};
 
 use crate::clock::{self, Date};
 use crate::itch::{self, stock_str, Body};
-use crate::{mold, pcap};
+use crate::{mbo, mold, pcap};
 
 fn to_py_err(e: pcap::Error) -> PyErr {
     match e {
@@ -271,6 +271,43 @@ fn _read_itch<'py>(
     Ok((out, d))
 }
 
+/// MBO records as one ``bytes`` of packed 56-byte DBN ``MboMsg`` records
+/// (little-endian), plus a dict of counts. ``symbols`` and ``date`` as in
+/// ``_read_itch``.
+#[pyfunction]
+#[pyo3(signature = (paths, symbols=None, date=None))]
+fn _read_mbo<'py>(
+    py: Python<'py>,
+    paths: Vec<PathBuf>,
+    symbols: Option<Vec<String>>,
+    date: Option<&str>,
+) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyDict>)> {
+    let date = parse_date(date)?;
+    let wanted: Option<Vec<itch::Stock>> =
+        symbols.map(|v| v.iter().filter_map(|s| itch::stock_from_str(s)).collect());
+    let mut buf: Vec<u8> = Vec::new();
+    let (itch_stats, mbo_stats) = mbo::read_mbo(&paths, date, wanted.as_deref(), |r| {
+        buf.extend_from_slice(r.as_ref())
+    })
+    .map_err(to_py_err)?;
+    let d = mold_stats(py, &itch_stats.mold)?;
+    for (k, v) in [
+        ("records", mbo_stats.records),
+        ("adds", mbo_stats.adds),
+        ("cancels", mbo_stats.cancels),
+        ("trades", mbo_stats.trades),
+        ("fills", mbo_stats.fills),
+        ("unknown_orders", mbo_stats.unknown_orders),
+        ("oversized", mbo_stats.oversized),
+        ("sequence_overflow", mbo_stats.sequence_overflow),
+        ("ts_in_delta_clamped", mbo_stats.ts_in_delta_clamped),
+        ("resting_at_end", mbo_stats.resting_at_end),
+    ] {
+        d.set_item(k, v)?;
+    }
+    Ok((PyBytes::new(py, &buf), d))
+}
+
 /// Midnight Eastern Time on ``date`` (``YYYY-MM-DD``), in ns since the epoch.
 #[pyfunction]
 fn _eastern_midnight(date: &str) -> PyResult<u64> {
@@ -283,6 +320,7 @@ fn _pcapmbo(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", crate::VERSION)?;
     m.add_function(wrap_pyfunction!(_read_messages, m)?)?;
     m.add_function(wrap_pyfunction!(_read_itch, m)?)?;
+    m.add_function(wrap_pyfunction!(_read_mbo, m)?)?;
     m.add_function(wrap_pyfunction!(_eastern_midnight, m)?)?;
     Ok(())
 }
