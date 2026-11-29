@@ -40,7 +40,7 @@ use dbn::{FlagSet, MboMsg, RecordHeader};
 
 use crate::clock::Date;
 use crate::itch::{self, Body, Event, Stock};
-use crate::mold::Session;
+use crate::mold::{self, Session};
 use crate::pcap;
 
 pub use dbn::{flags, UNDEF_PRICE};
@@ -369,10 +369,259 @@ pub fn read_mbo<P: AsRef<Path>>(
     symbols: Option<&[Stock]>,
     mut emit: impl FnMut(&MboMsg),
 ) -> pcap::Result<(itch::ItchStats, MboStats)> {
-    let mut mapper = Mapper::new();
-    let itch_stats = itch::read_itch(paths, date, symbols, |ev| mapper.map(&ev, &mut emit))?;
-    mapper.stats.resting_at_end = mapper.resting_orders() as u64;
-    Ok((itch_stats, mapper.stats))
+    let mut stream = MboStream::new(paths, date, symbols);
+    while stream.next_records(1 << 16, &mut emit)? > 0 {}
+    Ok(stream.stats())
+}
+
+/// MBO records from capture files, a batch at a time.
+pub struct MboStream {
+    files: mold::FileStream,
+    itch: itch::ItchDecoder,
+    mapper: Mapper,
+}
+
+impl MboStream {
+    pub fn new<P: AsRef<Path>>(paths: &[P], date: Option<Date>, symbols: Option<&[Stock]>) -> Self {
+        MboStream {
+            files: mold::FileStream::new(paths),
+            itch: itch::ItchDecoder::new(date, symbols),
+            mapper: Mapper::new(),
+        }
+    }
+
+    /// Emits records until at least `min_records` were emitted (finishing
+    /// the current pcap record) or the input ends. Returns how many were
+    /// emitted: 0 means the end.
+    pub fn next_records(
+        &mut self,
+        min_records: usize,
+        mut emit: impl FnMut(&MboMsg),
+    ) -> pcap::Result<usize> {
+        let mut n = 0usize;
+        let (files, itch, mapper) = (&mut self.files, &mut self.itch, &mut self.mapper);
+        while n < min_records {
+            let more = files.step(&mut |m| {
+                itch.handle(m, &mut |ev| {
+                    mapper.map(&ev, |r| {
+                        n += 1;
+                        emit(r)
+                    })
+                })
+            })?;
+            if !more {
+                break;
+            }
+        }
+        Ok(n)
+    }
+
+    /// The current session's locate codes.
+    pub fn symbols(&self) -> &itch::Symbols {
+        self.itch.symbols()
+    }
+
+    /// Wanted symbols per trading date, for DBN symbol mappings.
+    pub fn symbol_history(&self) -> Vec<itch::DaySymbols> {
+        self.itch.symbol_history()
+    }
+
+    pub fn stats(&self) -> (itch::ItchStats, MboStats) {
+        let mut mbo = self.mapper.stats.clone();
+        mbo.resting_at_end = self.mapper.resting_orders() as u64;
+        (self.itch.stats(self.files.tracker.stats.clone()), mbo)
+    }
+}
+
+/// MBO records as columns (struct of arrays), for Arrow.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Columns {
+    pub ts_recv: Vec<u64>,
+    pub ts_event: Vec<u64>,
+    pub instrument_id: Vec<u32>,
+    pub publisher_id: Vec<u16>,
+    pub action: Vec<u8>,
+    pub side: Vec<u8>,
+    pub price: Vec<i64>,
+    pub size: Vec<u32>,
+    pub order_id: Vec<u64>,
+    pub flags: Vec<u8>,
+    pub channel_id: Vec<u8>,
+    pub ts_in_delta: Vec<i32>,
+    pub sequence: Vec<u32>,
+}
+
+impl Columns {
+    pub fn with_capacity(n: usize) -> Self {
+        Columns {
+            ts_recv: Vec::with_capacity(n),
+            ts_event: Vec::with_capacity(n),
+            instrument_id: Vec::with_capacity(n),
+            publisher_id: Vec::with_capacity(n),
+            action: Vec::with_capacity(n),
+            side: Vec::with_capacity(n),
+            price: Vec::with_capacity(n),
+            size: Vec::with_capacity(n),
+            order_id: Vec::with_capacity(n),
+            flags: Vec::with_capacity(n),
+            channel_id: Vec::with_capacity(n),
+            ts_in_delta: Vec::with_capacity(n),
+            sequence: Vec::with_capacity(n),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.ts_recv.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ts_recv.is_empty()
+    }
+
+    pub fn push(&mut self, r: &MboMsg) {
+        self.ts_recv.push(r.ts_recv);
+        self.ts_event.push(r.hd.ts_event);
+        self.instrument_id.push(r.hd.instrument_id);
+        self.publisher_id.push(r.hd.publisher_id);
+        self.action.push(r.action as u8);
+        self.side.push(r.side as u8);
+        self.price.push(r.price);
+        self.size.push(r.size);
+        self.order_id.push(r.order_id);
+        self.flags.push(r.flags.raw());
+        self.channel_id.push(r.channel_id);
+        self.ts_in_delta.push(r.ts_in_delta);
+        self.sequence.push(r.sequence);
+    }
+}
+
+/// Writes the MBO records of capture files to a DBN file, zstd-compressed if
+/// `compress`. The metadata names dataset XNAS.ITCH and schema mbo, covers
+/// the records' `ts_event` range and maps each symbol to its locate code
+/// (`instrument_id`) per trading date.
+///
+/// Records go to a temporary file next to `out` first, because DBN puts the
+/// symbol mappings in the header and they are only known at the end.
+pub fn write_dbn<P: AsRef<Path>>(
+    paths: &[P],
+    out: &Path,
+    date: Option<Date>,
+    symbols: Option<&[Stock]>,
+    compress: bool,
+) -> pcap::Result<(itch::ItchStats, MboStats)> {
+    use std::io::{BufWriter, Write};
+
+    let tmp = out.with_file_name(format!(
+        ".{}.records.tmp",
+        out.file_name().and_then(|n| n.to_str()).unwrap_or("out")
+    ));
+    let result = (|| {
+        let mut stream = MboStream::new(paths, date, symbols);
+        let mut w = BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
+        let (mut first, mut last) = (u64::MAX, 0u64);
+        let mut err = None;
+        while stream.next_records(1 << 16, |r| {
+            first = first.min(r.hd.ts_event);
+            last = last.max(r.hd.ts_event);
+            if err.is_none() {
+                if let Err(e) = w.write_all(r.as_ref()) {
+                    err = Some(e);
+                }
+            }
+        })? > 0
+        {}
+        if let Some(e) = err {
+            return Err(e.into());
+        }
+        w.flush()?;
+        drop(w);
+
+        let start = if first == u64::MAX { 0 } else { first };
+        let end = std::num::NonZeroU64::new(last.saturating_add(1).max(start + 1));
+        let history = stream.symbol_history();
+        let requested: Vec<String> = match symbols {
+            Some(s) => s.iter().map(|x| itch::stock_str(x).to_string()).collect(),
+            None => {
+                let mut all: Vec<String> = history
+                    .iter()
+                    .flat_map(|(_, v)| v.iter().map(|(_, s)| itch::stock_str(s).to_string()))
+                    .collect();
+                all.sort();
+                all.dedup();
+                all
+            }
+        };
+        let metadata = dbn::Metadata::builder()
+            .dataset("XNAS.ITCH")
+            .schema(Some(dbn::Schema::Mbo))
+            .start(start)
+            .end(end)
+            .stype_in(Some(dbn::SType::RawSymbol))
+            .stype_out(dbn::SType::InstrumentId)
+            .symbols(requested)
+            .mappings(mappings(&history)?)
+            .build();
+
+        let file = BufWriter::with_capacity(1 << 20, std::fs::File::create(out)?);
+        let compression = if compress {
+            dbn::Compression::Zstd
+        } else {
+            dbn::Compression::None
+        };
+        let mut writer = dbn::encode::DynWriter::new(file, compression).map_err(encode_err)?;
+        dbn::encode::dbn::MetadataEncoder::new(&mut writer)
+            .encode(&metadata)
+            .map_err(encode_err)?;
+        let mut records = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(&tmp)?);
+        std::io::copy(&mut records, &mut writer)?;
+        writer.flush()?;
+        drop(writer);
+        Ok(stream.stats())
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    result
+}
+
+fn encode_err(e: dbn::Error) -> pcap::Error {
+    pcap::Error::Io(std::io::Error::other(e.to_string()))
+}
+
+/// DBN symbol mappings: for each symbol, the trading dates it was seen and
+/// its locate code on each.
+fn mappings(history: &[itch::DaySymbols]) -> pcap::Result<Vec<dbn::SymbolMapping>> {
+    use std::collections::BTreeMap;
+    let mut by_symbol: BTreeMap<String, Vec<dbn::MappingInterval>> = BTreeMap::new();
+    for (date, syms) in history {
+        let d0 = to_time_date(*date)?;
+        let d1 = d0.next_day().unwrap_or(d0);
+        for (locate, stock) in syms {
+            let intervals = by_symbol
+                .entry(itch::stock_str(stock).to_string())
+                .or_default();
+            // the same date twice (several sessions in one day): keep the first
+            if !intervals.iter().any(|i| i.start_date == d0) {
+                intervals.push(dbn::MappingInterval {
+                    start_date: d0,
+                    end_date: d1,
+                    symbol: locate.to_string(),
+                });
+            }
+        }
+    }
+    Ok(by_symbol
+        .into_iter()
+        .map(|(raw_symbol, intervals)| dbn::SymbolMapping {
+            raw_symbol,
+            intervals,
+        })
+        .collect())
+}
+
+fn to_time_date(d: Date) -> pcap::Result<time::Date> {
+    let month = time::Month::try_from(d.month as u8)
+        .map_err(|e| pcap::Error::Io(std::io::Error::other(e)))?;
+    time::Date::from_calendar_date(d.year, month, d.day as u8)
+        .map_err(|e| pcap::Error::Io(std::io::Error::other(e)))
 }
 
 #[cfg(test)]

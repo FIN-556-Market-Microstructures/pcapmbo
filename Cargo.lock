@@ -205,6 +205,7 @@ version = "0.0.0"
 dependencies = [
  "dbn",
  "pyo3",
+ "time",
  "zstd",
 ]
 

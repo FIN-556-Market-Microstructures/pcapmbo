@@ -21,7 +21,8 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-test = ["pytest>=7", "zstandard", "tzdata"]
+arrow = ["pyarrow>=14"]
+test = ["pytest>=7", "zstandard", "tzdata", "pyarrow>=14", "databento-dbn"]
 
 [project.urls]
 Repository = "https://github.com/FIN-556-Market-Microstructures/pcapmbo"

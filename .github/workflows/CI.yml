@@ -71,7 +71,7 @@ jobs:
           uv venv .venv
           source .venv/bin/activate
           uv pip install pcapmbo --no-index --no-deps --find-links dist --reinstall
-          uv pip install pytest zstandard tzdata
+          uv pip install pytest zstandard tzdata pyarrow databento-dbn
           pytest
 
   musllinux:
@@ -128,7 +128,7 @@ jobs:
           uv venv .venv
           source .venv/Scripts/activate
           uv pip install pcapmbo --no-index --no-deps --find-links dist --reinstall
-          uv pip install pytest zstandard tzdata
+          uv pip install pytest zstandard tzdata pyarrow databento-dbn
           pytest
 
   macos:
@@ -163,7 +163,7 @@ jobs:
           uv venv .venv
           source .venv/bin/activate
           uv pip install pcapmbo --no-index --no-deps --find-links dist --reinstall
-          uv pip install pytest zstandard tzdata
+          uv pip install pytest zstandard tzdata pyarrow databento-dbn
           pytest
 
   sdist:
