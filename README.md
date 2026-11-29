@@ -4,10 +4,10 @@ Decode raw exchange packet captures (pcap / pcap.zst) into standard
 market-by-order (MBO) events, with both the exchange timestamp and the
 capture timestamp. Rust core, Python API.
 
-> **Status: pre-alpha.** The capture layers work: pcap / pcap.zst, Ethernet
-> with VLAN tags, IPv4, UDP and MoldUDP64 sequencing (gaps, duplicates,
-> sessions across files). ITCH 5.0 decoding and MBO output are next; there is
-> no public Python API yet.
+> **Status: pre-alpha.** Captures are read through pcap / pcap.zst, Ethernet
+> with VLAN tags, IPv4, UDP and MoldUDP64 (gaps, duplicates, sessions across
+> files) and decoded as ITCH 5.0, with exchange timestamps converted from
+> Eastern Time. MBO output is next; there is no public Python API yet.
 
 ## Why
 
@@ -81,6 +81,12 @@ cargo run --release --example count -- capture.pcap.zst
 
 prints the messages per ITCH type, the gaps and duplicates found, and the
 throughput.
+
+### Checking against another parser
+
+`scripts/compare_with_course_parser.py` decodes the same captures with
+pcapmbo and with the FIN 556 course project's Python ITCH parser and
+compares every row, field by field.
 
 ## Licence
 
