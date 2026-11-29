@@ -21,8 +21,8 @@ pcapmbo.to_dbn("capture.pcap.zst", "nvda.mbo.dbn.zst", symbols=["NVDA"])
 files (nanosecond or microsecond, plain or zstd-compressed), with Ethernet,
 up to two VLAN tags, IPv4 and UDP.
 
-> **Status: alpha.** Decoding is checked against an independent parser on
-> real Nasdaq captures (below). The API may still change before 1.0.
+> **Status: alpha (0.1).** Checked against an independent parser on real
+> Nasdaq captures (below). The API may still change before 1.0.
 
 ## Why
 
@@ -105,15 +105,22 @@ pcapmbo and with an independent Python ITCH parser (from the UIUC FIN 556
 course project that pcapmbo grew out of) and compares every row.
 
 One 10-minute Nasdaq file at the open (3 Feb 2025, 1.1 GB compressed,
-45,088,399 messages), filtered to NVDA, AAPL and TSLA, on an Apple M4 Pro:
+45,088,399 messages), filtered to NVDA, AAPL and TSLA, on an Apple M4 Pro.
+The course parsers keep an order book, as pcapmbo's MBO output does:
 
 | | wall time | peak memory |
 |---|---|---|
-| Python reference parser | 50.4 s | 4.68 GB |
-| C++ build of the same parser | 3.2 s | 45 MB |
-| **pcapmbo** (ITCH decoding) | **3.4 s** | **15 MB** |
+| Python reference parser | 53.4 s | 4.55 GB |
+| C++ build of the same parser | 3.5 s | 77 MB |
+| **pcapmbo**, ITCH decoding | **3.3 s** | **17 MB** |
+| **pcapmbo**, MBO records | **3.4 s** | 365 MB |
 
-All 1,618,385 rows for the three stocks matched the reference on every field.
+The MBO run collects all 2.1 million records (about 115 MB) in one buffer and
+copies it into Python; `read_pcap` streams them in batches instead.
+
+All 1,618,385 rows for the three stocks matched the reference on every field,
+including the side and price it takes from its order book on executions,
+cancels and deletes. 0 gaps, 0 duplicates, 0 malformed messages.
 
 ## Market data
 
