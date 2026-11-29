@@ -4,7 +4,7 @@ project's Python ITCH parser (parser/itch_parser.py), and compare them row
 by row.
 
     python scripts/compare_with_course_parser.py ROOT --course-parser PATH \\
-        --symbols NVDA,AAPL [--max-files N]
+        --symbols NVDA,AAPL [--cpp-parser PATH] [--max-files N]
 
 ROOT is a folder in the course layout: date folders (YYYYMMDD) holding
 files named ...YYYYMMDDTHHMMSS.pcap.zst. Both parsers read the same files
@@ -16,11 +16,17 @@ compared: the course parser's side and price on executions, cancels and
 deletes and its side on replaces, which come from its order book rather
 than from the message (checked once pcapmbo has its MBO layer).
 
+With --cpp-parser (the course repo's C++ build of the same parser), its
+CSV is checked byte for byte against the Python parser's, and all three are
+timed. Each parser runs as its own process, so wall time and peak memory are
+measured the same way for all three.
+
 Exit status 0 if every row matches.
 """
 
 import argparse
 import csv
+import filecmp
 import glob
 import os
 import re
@@ -68,6 +74,32 @@ def parse_exchange_time(date_et, time_et):
     y, mo, d = (int(x) for x in date_et.split("-"))
     midnight = int(datetime(y, mo, d, tzinfo=ET).timestamp()) * NS
     return midnight + (h * 3600 + m * 60 + s) * NS + int(frac.ljust(9, "0"))
+
+
+def run_timed(cmd):
+    """Runs `cmd`; returns (seconds, peak memory in bytes or None, exit code, output)."""
+    with tempfile.TemporaryFile("w+") as log:
+        t0 = time.time()
+        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, text=True)
+        peak = None
+        if hasattr(os, "wait4"):
+            _, status, usage = os.wait4(proc.pid, 0)
+            proc.returncode = os.waitstatus_to_exitcode(status)
+            # ru_maxrss is in bytes on macOS and in KiB on Linux
+            peak = usage.ru_maxrss if sys.platform == "darwin" else usage.ru_maxrss * 1024
+        else:
+            proc.wait()
+        secs = time.time() - t0
+        log.seek(0)
+        return secs, peak, proc.returncode, log.read()
+
+
+PCAPMBO_TIMED = """
+import sys
+from pcapmbo import _pcapmbo
+rows, stats = _pcapmbo._read_itch(sys.argv[2:], symbols=sys.argv[1].split(","))
+print(len(rows), stats["messages"])
+"""
 
 
 def price(p):
@@ -152,6 +184,7 @@ def main():
     ap.add_argument("root")
     ap.add_argument("--course-parser", required=True, help="path to the course repo's parser/itch_parser.py")
     ap.add_argument("--symbols", required=True, help="comma-separated, e.g. NVDA,AAPL")
+    ap.add_argument("--cpp-parser", help="the course repo's C++ build (itch_parser), to time it too")
     ap.add_argument("--max-files", type=int)
     ap.add_argument("--show", type=int, default=10, help="mismatches to print (default 10)")
     args = ap.parse_args()
@@ -164,25 +197,42 @@ def main():
         sys.exit(f"no ...YYYYMMDDTHHMMSS.pcap.zst files under {args.root}")
     print(f"{len(files)} file(s): {os.path.basename(files[0])} ... {os.path.basename(files[-1])}")
 
-    with tempfile.TemporaryDirectory() as out:
-        cmd = [sys.executable, args.course_parser, args.root, "--tickers", ",".join(symbols),
-               "--include-admin", "--no-book", "--outdir", out]
-        if args.max_files:
-            cmd += ["--max-files", str(args.max_files)]
-        print("course parser ...", flush=True)
-        t0 = time.time()
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        t_course = time.time() - t0
-        if r.returncode != 0:
-            sys.exit("course parser failed:\n" + r.stdout[-2000:] + r.stderr[-2000:])
-        (csv_path,) = glob.glob(os.path.join(out, "*.csv"))
+    flags = ["--tickers", ",".join(symbols), "--include-admin", "--no-book"]
+    if args.max_files:
+        flags += ["--max-files", str(args.max_files)]
+    timings = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        out_py, out_cpp = os.path.join(tmp, "py"), os.path.join(tmp, "cpp")
+        print("course parser (Python) ...", flush=True)
+        secs, peak, code, log = run_timed([sys.executable, args.course_parser, args.root, *flags,
+                                           "--outdir", out_py])
+        if code != 0:
+            sys.exit("course parser failed:\n" + log[-3000:])
+        timings["course parser (Python)"] = (secs, peak)
+        (csv_path,) = glob.glob(os.path.join(out_py, "*.csv"))
+        cpp_identical = None
+        if args.cpp_parser:
+            print("course parser (C++) ...", flush=True)
+            secs, peak, code, log = run_timed([args.cpp_parser, args.root, *flags, "--outdir", out_cpp])
+            if code != 0:
+                sys.exit("C++ parser failed:\n" + log[-3000:])
+            timings["course parser (C++)"] = (secs, peak)
+            (cpp_csv,) = glob.glob(os.path.join(out_cpp, "*.csv"))
+            cpp_identical = filecmp.cmp(csv_path, cpp_csv, shallow=False)
+        # Twice: decoding everything but keeping no rows (the parsers' own cost),
+        # and handing the kept rows to Python as dicts (what this script uses).
+        # All timing happens before this script loads anything large: a child
+        # process's peak memory can include memory it inherits from us.
+        for label, syms in (("pcapmbo, decode only", "-"), ("pcapmbo, rows to Python", ",".join(symbols))):
+            print(f"{label} ...", flush=True)
+            secs, peak, code, log = run_timed([sys.executable, "-c", PCAPMBO_TIMED, syms, *files])
+            if code != 0:
+                sys.exit("pcapmbo failed:\n" + log[-3000:])
+            timings[label] = (secs, peak)
+
         with open(csv_path, newline="") as fh:
             course_rows = list(csv.DictReader(fh))
-
-    print("pcapmbo ...", flush=True)
-    t0 = time.time()
     rows, stats = _pcapmbo._read_itch(files, symbols=symbols)
-    t_pcapmbo = time.time() - t0
 
     wanted = set(symbols)
     course = {}
@@ -211,9 +261,15 @@ def main():
             diff = {f: (a.get(f), b.get(f)) for f in sorted(set(a) | set(b)) if a.get(f) != b.get(f)}
             mismatches.append((k, t, diff))
 
-    print(f"\ncourse parser: {len(course):,} rows in {t_course:.1f} s")
-    print(f"pcapmbo:       {len(ours):,} rows in {t_pcapmbo:.1f} s "
-          f"({stats['messages']:,} messages read, all symbols)")
+    print(f"\n{stats['messages']:,} messages read (all symbols); rows kept for {', '.join(symbols)}: "
+          f"course parser {len(course):,}, pcapmbo {len(ours):,}")
+    base = timings["course parser (Python)"][0]
+    print("\n parser                     wall time   vs Python   peak memory")
+    for name, (secs, peak) in timings.items():
+        mem = f"{peak / 2**30:.2f} GB" if peak and peak >= 2**30 else (f"{peak / 2**20:.0f} MB" if peak else "n/a")
+        print(f" {name:<24} {secs:>9.1f} s   {base / secs:>7.1f}x   {mem:>11}")
+    if cpp_identical is not None:
+        print(f"\nC++ CSV identical to Python CSV: {'yes' if cpp_identical else 'NO'}")
     print(f"pcapmbo saw {len(stats['gaps'])} gap(s), {stats['duplicate_packets']} duplicate packet(s), "
           f"{stats['wrong_length']} wrong-length and {stats['unknown_type']} unknown message(s); "
           f"trading date(s) {', '.join(stats['dates'])}")
@@ -228,7 +284,7 @@ def main():
         for k in keys[:args.show]:
             print(f"  {label}: seq {k[0]} {side[k]['type']} {side[k].get('symbol')}")
 
-    ok = not mismatches and not only_course and not only_ours
+    ok = not mismatches and not only_course and not only_ours and cpp_identical is not False
     print("\nRESULT: " + ("every row matches" if ok else "differences found"))
     return 0 if ok else 1
 
