@@ -122,6 +122,11 @@ All 1,618,385 rows for the three stocks matched the reference on every field,
 including the side and price it takes from its order book on executions,
 cancels and deletes. 0 gaps, 0 duplicates, 0 malformed messages.
 
+For whole days, `scripts/benchmark_days.py` times the course's C++ parser and
+pcapmbo (decode only, Arrow, DBN file) on every file of each day, and checks
+pcapmbo's MBO records against the C++ parser's rows message by message. Both
+sides are streamed, so memory stays flat however long the day.
+
 ## Market data
 
 This repository contains **code only**. Never commit market data, licensed
