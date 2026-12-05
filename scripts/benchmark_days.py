@@ -201,7 +201,7 @@ def check_day(csv_path, files, symbols, show):
     clock = Clock()
     ours, theirs = mbo_messages(files, symbols), course_messages(csv_path, symbols, clock)
     a, b = next(theirs, None), next(ours, None)
-    out = {"messages": 0, "matched": 0, "different": 0, "only_cpp": 0, "only_pcapmbo": 0, "examples": []}
+    out = {"checked": 0, "matched": 0, "different": 0, "only_cpp": 0, "only_pcapmbo": 0, "examples": []}
 
     def note(kind, msg):
         if len(out["examples"]) < show:
@@ -213,7 +213,7 @@ def check_day(csv_path, files, symbols, show):
                 out["only_cpp"] += 1
                 note("only C++", a)
             else:
-                out["messages"] += 1
+                out["checked"] += 1
                 out["matched"] += 1
             a = next(theirs, None)
         elif a is None or b[0] < a[0]:
@@ -221,7 +221,7 @@ def check_day(csv_path, files, symbols, show):
             note("only pcapmbo", b)
             b = next(ours, None)
         else:
-            out["messages"] += 1
+            out["checked"] += 1
             if a[1] == b[1] and a[2] == b[2] and same(a[3], b[3]):
                 out["matched"] += 1
             else:
@@ -286,7 +286,7 @@ def run_day(root, day, args, symbols):
         row.update({k: v for k, v in res.items() if k != "examples"}, check_s=secs, check_mb=(peak or 0) / 1e6)
         ok = res["different"] == res["only_cpp"] == res["only_pcapmbo"] == 0
         row["check"] = "pass" if ok else "FAIL"
-        print(f"  check   {row['check']}: {res['matched']:,} of {res['messages']:,} messages match "
+        print(f"  check   {row['check']}: {res['matched']:,} of {res['checked']:,} messages match "
               f"({row['check_s']:.0f} s)", flush=True)
         for e in res["examples"]:
             print("    " + e)
@@ -294,13 +294,13 @@ def run_day(root, day, args, symbols):
 
 
 def table(rows):
-    L = ["| Day | Files | GB | Messages | Gaps | C++ | pcapmbo decode | pcapmbo Arrow | pcapmbo DBN | "
+    L = ["| Day | Files | GB | All messages | Gaps | C++ | pcapmbo decode | pcapmbo Arrow | pcapmbo DBN | "
          "MBO records | Check |", "|---|---|---|---|---|---|---|---|---|---|---|"]
     t = lambda r, k: f"{r[f'{k}_s']:.0f} s / {r[f'{k}_mb']:,.0f} MB"  # noqa: E731
     for r in rows:
         chk = r.get("check", "—")
         if chk != "—":
-            chk = f"{chk} ({r['matched']:,} / {r['messages']:,})"
+            chk = f"{chk} ({r['matched']:,} / {r['checked']:,})"
         L.append(f"| {r['date']} | {r['files']} | {r['gb']:.1f} | {r['messages']:,} | {r['gaps']} | {t(r, 'cpp')} | "
                  f"{t(r, 'decode')} | {t(r, 'arrow')} | {t(r, 'dbn')} | {r['records']:,} | {chk} |")
     return "\n".join(L)
